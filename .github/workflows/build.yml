@@ -1,0 +1,95 @@
+name: Build Highspeed Tile APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore Signing Keystore
+        uses: actions/cache@v4
+        with:
+          path: .keystore
+          key: highspeed-keystore-v1
+
+      - name: Compile & Sign Highspeed QS Tile APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          PLAT="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)"
+          echo "Using build-tools=$BT | platform=$PLAT"
+
+          mkdir -p build/res/drawable build/classes build/dex .keystore
+          cp ic_highspeed.xml build/res/drawable/ic_highspeed.xml
+
+          cat << 'EOF' > build/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="dev.s22.highspeed"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+              <application
+                  android:label="Highspeed"
+                  android:icon="@drawable/ic_highspeed">
+                  <service
+                      android:name=".HighspeedTileService"
+                      android:exported="true"
+                      android:icon="@drawable/ic_highspeed"
+                      android:label="Highspeed"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.service.quicksettings.ACTIVE_TILE"
+                          android:value="false" />
+                      <meta-data
+                          android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                          android:value="true" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          "$BT/aapt2" compile -o build/res.zip --dir build/res
+          "$BT/aapt2" link -o build/unsigned.apk \
+            -I "$PLAT/android.jar" \
+            --manifest build/AndroidManifest.xml \
+            build/res.zip
+
+          javac --release 11 -cp "$PLAT/android.jar" -d build/classes HighspeedTileService.java
+          "$BT/d8" --release --min-api 31 \
+            --lib "$PLAT/android.jar" \
+            --output build/dex \
+            $(find build/classes -name '*.class')
+
+          (cd build/dex && zip -q ../unsigned.apk classes.dex)
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+          if [ ! -f .keystore/release.jks ]; then
+            keytool -genkeypair -noprompt -keystore .keystore/release.jks -alias highspeed \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass highspeed123 -keypass highspeed123 \
+              -dname "CN=Highspeed,O=S22,C=IN"
+          fi
+
+          "$BT/apksigner" sign \
+            --ks .keystore/release.jks --ks-pass pass:highspeed123 --ks-key-alias highspeed \
+            --out Highspeed-v1.0.apk build/aligned.apk
+          "$BT/apksigner" verify --verbose Highspeed-v1.0.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Highspeed-APK
+          path: Highspeed-v1.0.apk
